@@ -47,6 +47,8 @@ dependencies {
     implementation(libs.androidx.constraintlayout)
     implementation(libs.temi.sdk)
     implementation(libs.tensorflow.lite.task.audio)
+    implementation("com.google.mlkit:object-detection:17.0.2")
+    implementation(libs.androidx.palette.ktx)
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)

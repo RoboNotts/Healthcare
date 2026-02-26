@@ -2,6 +2,8 @@ package com.example.receptionist
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -9,35 +11,73 @@ import android.util.Log
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.palette.graphics.Palette
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.objects.ObjectDetection
+import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import com.robotemi.sdk.Robot
 import com.robotemi.sdk.TtsRequest
 import com.robotemi.sdk.Robot.AsrListener
 import com.robotemi.sdk.listeners.OnRobotReadyListener
+import com.robotemi.sdk.listeners.OnConversationStatusChangedListener
 import com.robotemi.sdk.SttLanguage
 import org.tensorflow.lite.task.audio.classifier.AudioClassifier
 import java.util.*
 import kotlin.concurrent.scheduleAtFixedRate
+import kotlin.math.pow
 
-class MainActivity : AppCompatActivity(), OnRobotReadyListener, AsrListener {
+class MainActivity : AppCompatActivity(),
+    OnRobotReadyListener,
+    AsrListener,
+    OnConversationStatusChangedListener {
+
     private lateinit var robot: Robot
-    
+
     // YAMNet variables
     private var classifier: AudioClassifier? = null
     private var audioRecord: android.media.AudioRecord? = null
     private var classificationTimer: Timer? = null
 
+    // Cooldown variables
+    private var lastDoorbellTime: Long = 0
+    private val DOORBELL_COOLDOWN_MS = 5000
+
     private val REQUEST_RECORD_AUDIO = 1337
     private val MODEL_FILE = "yamnet.tflite"
     private val DOORBELL_CLASSES = listOf("Doorbell", "Ding-dong", "Chime", "Knock", "Ding", "Buzzer")
 
+    // ML Kit Object Detector
+    private val options = ObjectDetectorOptions.Builder()
+        .setDetectorMode(ObjectDetectorOptions.SINGLE_IMAGE_MODE)
+        .enableMultipleObjects()
+        .build()
+    private val objectDetector = ObjectDetection.getClient(options)
+
+    data class Guest(
+        var name: String = "",
+        var drink: String = "",
+        var visualAttribute: String = ""
+    )
+
+    private enum class ConversationState {
+        ASKING_NAME,
+        ASKING_DRINK,
+        PLACING_BAG,
+        IDLE
+    }
+
+    private var guest1 = Guest()
+    private var userName: String = ""
+    private var userDrink: String = ""
+    private var currentState = ConversationState.IDLE
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-        
+
         robot = Robot.getInstance()
 
-        // Request microphone permission for YAMNet
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) 
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_RECORD_AUDIO)
         } else {
@@ -49,89 +89,205 @@ class MainActivity : AppCompatActivity(), OnRobotReadyListener, AsrListener {
         super.onStart()
         robot.addOnRobotReadyListener(this)
         robot.addAsrListener(this)
+        robot.addOnConversationStatusChangedListener(this)
     }
 
     override fun onStop() {
         robot.removeOnRobotReadyListener(this)
         robot.removeAsrListener(this)
+        robot.removeOnConversationStatusChangedListener(this)
         stopAudioClassification()
         super.onStop()
     }
 
-    override fun onResume() {
-        super.onResume()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) 
-            == PackageManager.PERMISSION_GRANTED) {
-            startAudioClassification()
-        }
-    }
-
-    // --- Temi Repeating Logic ---
-
     override fun onRobotReady(isReady: Boolean) {
         if (isReady) {
             robot.hideTopBar()
-            // Start the initial conversation
-            robot.askQuestion("Hi there, I am listening for your voice and doorbells. Say something!")
+            // Debug: Check if Kitchen exists on the map
+            Log.d("RobotLocations", "Available: ${robot.locations}")
+
+            currentState = ConversationState.ASKING_NAME
+            robot.askQuestion("Hi there, what is your name?")
         }
     }
 
     override fun onAsrResult(asrResult: String, sttLanguage: SttLanguage) {
-        robot.finishConversation()
-        val ttsRequest = TtsRequest.create("You said: $asrResult", true)
-        robot.speak(ttsRequest)
-        
-        // After speaking, wait 3 seconds and listen again to keep the loop going
-        Handler(Looper.getMainLooper()).postDelayed({
-            robot.askQuestion("I'm listening again.")
-        }, 3000)
+        Log.d("ASR_Result", "Heard: $asrResult")
+
+        when (currentState) {
+            ConversationState.ASKING_NAME -> {
+                userName = asrResult
+                guest1.name = userName
+                currentState = ConversationState.ASKING_DRINK
+                robot.askQuestion("Nice to meet you, $userName. What is your favourite drink?")
+            }
+            ConversationState.ASKING_DRINK -> {
+                userDrink = asrResult
+                guest1.drink = userDrink
+                currentState = ConversationState.PLACING_BAG
+                // Consolidated speak and question to avoid the robot interrupting itself
+                robot.askQuestion("Got it! Your name is $userName, and your favourite drink is $userDrink. Please place your bag on my tray and let me know when you finish.")
+            }
+            ConversationState.PLACING_BAG -> {
+                // IMMEDIATELY finish conversation to stop the system from giving the "I'm afraid..." error
+                robot.finishConversation()
+                currentState = ConversationState.IDLE
+
+                // 1. Capture the camera frame
+                val currentFrame = getCurrentCameraFrame()
+
+                // 2. Extract the visual attribute
+                extractGuestAttribute(currentFrame) { colorString ->
+                    guest1.visualAttribute = colorString
+
+                    // 3. Announce the color and the destination
+                    val speech = "I see you are wearing a $colorString shirt. Follow me to the kitchen."
+                    robot.speak(TtsRequest.create(speech, false))
+
+                    // 4. Navigate to the kitchen
+                    val destination = "kitchen"
+                    if (robot.locations.any { it.equals(destination, ignoreCase = true) }) {
+                        robot.goTo(destination)
+                    } else {
+                        Log.e("Navigation", "Location 'Kitchen' not found. Make sure it is saved on the map.")
+                    }
+                }
+            }
+            ConversationState.IDLE -> { }
+        }
+    }
+
+    override fun onConversationStatusChanged(status: Int, text: String) {
+        if (status == OnConversationStatusChangedListener.IDLE) {
+            Handler(Looper.getMainLooper()).postDelayed({
+                when (currentState) {
+                    ConversationState.ASKING_NAME -> robot.askQuestion("I'm still listening. What is your name?")
+                    ConversationState.ASKING_DRINK -> robot.askQuestion("I missed that. What is your favourite drink?")
+                    ConversationState.PLACING_BAG -> robot.askQuestion("Please let me know when your bag is on the tray.")
+                    else -> {}
+                }
+            }, 1500)
+        }
+    }
+
+    // --- Vision Logic ---
+
+    private fun extractGuestAttribute(cameraFrame: Bitmap, onResult: (String) -> Unit) {
+        val image = InputImage.fromBitmap(cameraFrame, 0)
+
+        objectDetector.process(image)
+            .addOnSuccessListener { detectedObjects ->
+                if (detectedObjects.isNotEmpty()) {
+                    val boundingBox = detectedObjects[0].boundingBox
+
+                    // Ensure bounds are within the image dimensions to prevent a crash
+                    val left = boundingBox.left.coerceAtLeast(0)
+                    val top = (boundingBox.top + (boundingBox.height() / 4)).coerceAtLeast(0)
+                    val width = boundingBox.width().coerceAtMost(cameraFrame.width - left)
+                    val height = (boundingBox.height() / 2).coerceAtMost(cameraFrame.height - top)
+
+                    if (width > 0 && height > 0) {
+                        val torsoBitmap = Bitmap.createBitmap(cameraFrame, left, top, width, height)
+
+                        Palette.from(torsoBitmap).generate { palette ->
+                            val dominantSwatch = palette?.dominantSwatch
+                            val rgbColor = dominantSwatch?.rgb ?: Color.BLACK
+
+                            val colorName = getColorNameFromRgb(rgbColor)
+                            onResult(colorName)
+                        }
+                    } else {
+                        onResult("unknown colour")
+                    }
+                } else {
+                    onResult("unknown colour")
+                }
+            }
+            .addOnFailureListener {
+                Log.e("Vision", "Object detection failed", it)
+                onResult("unknown colour")
+            }
+    }
+
+    private fun getColorNameFromRgb(color: Int): String {
+        val r = (color shr 16) and 0xFF
+        val g = (color shr 8) and 0xFF
+        val b = color and 0xFF
+
+        val colors = mapOf(
+            "red" to intArrayOf(255, 0, 0),
+            "green" to intArrayOf(0, 255, 0),
+            "blue" to intArrayOf(0, 0, 255),
+            "black" to intArrayOf(0, 0, 0),
+            "white" to intArrayOf(255, 255, 255),
+            "yellow" to intArrayOf(255, 255, 0),
+            "orange" to intArrayOf(255, 165, 0),
+            "purple" to intArrayOf(128, 0, 128)
+        )
+
+        var closestColorName = "unknown colour"
+        var minDistance = Double.MAX_VALUE
+
+        for ((name, rgb) in colors) {
+            val dist = (r - rgb[0]).toDouble().pow(2.0) +
+                    (g - rgb[1]).toDouble().pow(2.0) +
+                    (b - rgb[2]).toDouble().pow(2.0)
+            if (dist < minDistance) {
+                minDistance = dist
+                closestColorName = name
+            }
+        }
+        return closestColorName
+    }
+
+    private fun getCurrentCameraFrame(): Bitmap {
+        // TODO: Replace this placeholder with your actual CameraX or Temi camera feed Bitmap.
+        // Returning a 1x1 black bitmap so the code compiles and runs without crashing.
+        val fallbackBitmap = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
+        fallbackBitmap.eraseColor(Color.RED) // Mocking a red shirt for testing
+        return fallbackBitmap
     }
 
     // --- YAMNet Doorbell Logic ---
 
     private fun startAudioClassification() {
         if (classifier != null) return
-
         try {
             classifier = AudioClassifier.createFromFile(this, MODEL_FILE)
             val record = classifier!!.createAudioRecord()
             record.startRecording()
             audioRecord = record
-
             val audioTensor = classifier!!.createInputTensorAudio()
 
             classificationTimer = Timer()
             classificationTimer?.scheduleAtFixedRate(0, 500) {
                 audioTensor.load(audioRecord)
                 val results = classifier!!.classify(audioTensor)
-
-                val topDoorbell = results[0].categories.find { 
-                    it.label in DOORBELL_CLASSES && it.score > 0.3f 
+                val topDoorbell = results[0].categories.find {
+                    it.label in DOORBELL_CLASSES && it.score > 0.3f
                 }
-
                 if (topDoorbell != null) {
-                    runOnUiThread {
-                        Log.d("AudioClassification", "Detected: ${topDoorbell.label} (${topDoorbell.score})")
-                        // Stop any ongoing conversation to announce the doorbell
-                        robot.finishConversation()
-                        val ttsRequest = TtsRequest.create("Excuse me, someone is at the door", true)
-                        robot.speak(ttsRequest)
+                    val currentTime = System.currentTimeMillis()
+                    if (currentTime - lastDoorbellTime > DOORBELL_COOLDOWN_MS) {
+                        lastDoorbellTime = currentTime
+                        runOnUiThread {
+                            robot.finishConversation()
+                            currentState = ConversationState.IDLE
+                            robot.speak(TtsRequest.create("Excuse me, someone is at the door", true))
+                        }
                     }
                 }
             }
         } catch (e: Exception) {
-            Log.e("AudioClassification", "Error initializing classifier", e)
+            Log.e("AudioClassification", "Error", e)
         }
     }
 
     private fun stopAudioClassification() {
         classificationTimer?.cancel()
-        classificationTimer = null
         audioRecord?.stop()
         audioRecord?.release()
-        audioRecord = null
         classifier?.close()
-        classifier = null
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
