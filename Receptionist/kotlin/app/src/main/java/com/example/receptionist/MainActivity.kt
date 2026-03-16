@@ -18,8 +18,10 @@ import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import com.robotemi.sdk.Robot
 import com.robotemi.sdk.TtsRequest
 import com.robotemi.sdk.Robot.AsrListener
+import com.robotemi.sdk.Robot.TtsListener
 import com.robotemi.sdk.listeners.OnRobotReadyListener
 import com.robotemi.sdk.listeners.OnConversationStatusChangedListener
+import com.robotemi.sdk.listeners.OnGoToLocationStatusChangedListener
 import com.robotemi.sdk.SttLanguage
 import org.tensorflow.lite.task.audio.classifier.AudioClassifier
 import java.util.*
@@ -29,7 +31,9 @@ import kotlin.math.pow
 class MainActivity : AppCompatActivity(),
     OnRobotReadyListener,
     AsrListener,
-    OnConversationStatusChangedListener {
+    TtsListener,
+    OnConversationStatusChangedListener,
+    OnGoToLocationStatusChangedListener {
 
     private lateinit var robot: Robot
 
@@ -62,6 +66,7 @@ class MainActivity : AppCompatActivity(),
     private enum class ConversationState {
         ASKING_NAME,
         ASKING_DRINK,
+        WAITING_FOR_BAG,
         PLACING_BAG,
         IDLE
     }
@@ -70,6 +75,7 @@ class MainActivity : AppCompatActivity(),
     private var userName: String = ""
     private var userDrink: String = ""
     private var currentState = ConversationState.IDLE
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -89,13 +95,17 @@ class MainActivity : AppCompatActivity(),
         super.onStart()
         robot.addOnRobotReadyListener(this)
         robot.addAsrListener(this)
+        robot.addTtsListener(this)
         robot.addOnConversationStatusChangedListener(this)
+        robot.addOnGoToLocationStatusChangedListener(this)
     }
 
     override fun onStop() {
         robot.removeOnRobotReadyListener(this)
         robot.removeAsrListener(this)
+        robot.removeTtsListener(this)
         robot.removeOnConversationStatusChangedListener(this)
+        robot.removeOnGoToLocationStatusChangedListener(this)
         stopAudioClassification()
         super.onStop()
     }
@@ -103,11 +113,49 @@ class MainActivity : AppCompatActivity(),
     override fun onRobotReady(isReady: Boolean) {
         if (isReady) {
             robot.hideTopBar()
-            // Debug: Check if Kitchen exists on the map
             Log.d("RobotLocations", "Available: ${robot.locations}")
 
-            currentState = ConversationState.ASKING_NAME
-            robot.askQuestion("Hi there, what is your name?")
+            val doorLocation = "door"
+            if (robot.locations.any { it.equals(doorLocation, ignoreCase = true) }) {
+                Log.d("Navigation", "Going to door immediately on ready")
+                robot.goTo(doorLocation)
+            } else {
+                Log.e("Navigation", "Location 'door' not found. Starting conversation as fallback.")
+                currentState = ConversationState.ASKING_NAME
+                robot.askQuestion("Hi there, what is your name?")
+            }
+        }
+    }
+
+    override fun onGoToLocationStatusChanged(
+        location: String,
+        status: String,
+        descriptionId: Int,
+        description: String
+    ) {
+        Log.d("GoToStatus", "Location: $location, Status: $status")
+
+        if (status == OnGoToLocationStatusChangedListener.COMPLETE) {
+            when {
+                location.equals("door", ignoreCase = true) -> {
+                    // Removed the 500ms delay here
+                    currentState = ConversationState.ASKING_NAME
+                    robot.askQuestion("Hi there, what is your name?")
+                }
+                location.equals("living room 2", ignoreCase = true) -> {
+                    robot.speak(TtsRequest.create("We are at the living room. I will take you to an available seat.", false))
+                    val seatLocation = "seat 1"
+                    if (robot.locations.any { it.equals(seatLocation, ignoreCase = true) }) {
+                        robot.goTo(seatLocation)
+                    } else {
+                        Log.e("Navigation", "Location '$seatLocation' not found.")
+                    }
+                }
+                location.equals("seat 1", ignoreCase = true) -> {
+                    Log.d("Navigation", "Successfully arrived at seat 1")
+                    robot.speak(TtsRequest.create("Please take a seat.", true))
+                }
+            }
         }
     }
 
@@ -124,54 +172,67 @@ class MainActivity : AppCompatActivity(),
             ConversationState.ASKING_DRINK -> {
                 userDrink = asrResult
                 guest1.drink = userDrink
-                currentState = ConversationState.PLACING_BAG
-                // Consolidated speak and question to avoid the robot interrupting itself
-                robot.askQuestion("Got it! Your name is $userName, and your favourite drink is $userDrink. Please place your bag on my tray and let me know when you finish.")
+
+                robot.finishConversation()
+
+                // Removed the 100ms delay here
+                currentState = ConversationState.WAITING_FOR_BAG
+                val request = TtsRequest.create("Got it! Your name is $userName, and your favourite drink is $userDrink.", true)
+                robot.speak(request)
             }
             ConversationState.PLACING_BAG -> {
-                // IMMEDIATELY finish conversation to stop the system from giving the "I'm afraid..." error
                 robot.finishConversation()
-                currentState = ConversationState.IDLE
 
-                // 1. Capture the camera frame
+                // Removed the 100ms delay here
+                currentState = ConversationState.IDLE
+                robot.speak(TtsRequest.create("Thank you. I will take you to the living room now.", true))
+
                 val currentFrame = getCurrentCameraFrame()
 
-                // 2. Extract the visual attribute
                 extractGuestAttribute(currentFrame) { colorString ->
                     guest1.visualAttribute = colorString
 
-                    // 3. Announce the color and the destination
-                    val speech = "I see you are wearing a $colorString shirt. Follow me to the kitchen."
-                    robot.speak(TtsRequest.create(speech, false))
-
-                    // 4. Navigate to the kitchen
-                    val destination = "kitchen"
+                    val destination = "living room 2"
                     if (robot.locations.any { it.equals(destination, ignoreCase = true) }) {
                         robot.goTo(destination)
                     } else {
-                        Log.e("Navigation", "Location 'Kitchen' not found. Make sure it is saved on the map.")
+                        Log.e("Navigation", "Location 'Living Room 2' not found.")
                     }
                 }
             }
-            ConversationState.IDLE -> { }
+            else -> {}
+        }
+    }
+
+    override fun onTtsStatusChanged(ttsRequest: TtsRequest) {
+        if (ttsRequest.status == TtsRequest.Status.COMPLETED && currentState == ConversationState.WAITING_FOR_BAG) {
+            // Removed the 10-second bagTimerRunnable delay here.
+            // Temi will now immediately ask the next question after finishing the previous sentence.
+            currentState = ConversationState.PLACING_BAG
+            robot.askQuestion("Place the bag on the tray and let me know when you have finished.")
         }
     }
 
     override fun onConversationStatusChanged(status: Int, text: String) {
         if (status == OnConversationStatusChangedListener.IDLE) {
-            Handler(Looper.getMainLooper()).postDelayed({
-                when (currentState) {
-                    ConversationState.ASKING_NAME -> robot.askQuestion("I'm still listening. What is your name?")
-                    ConversationState.ASKING_DRINK -> robot.askQuestion("I missed that. What is your favourite drink?")
-                    ConversationState.PLACING_BAG -> robot.askQuestion("Please let me know when your bag is on the tray.")
-                    else -> {}
-                }
-            }, 1500)
+            if (currentState == ConversationState.ASKING_NAME ||
+                currentState == ConversationState.ASKING_DRINK ||
+                currentState == ConversationState.PLACING_BAG) {
+
+                // Kept the 2000ms delay here as this is a fallback timeout (preventing the robot from instantly spamming the question if the user is silent), not a conversation delay.
+                mainHandler.postDelayed({
+                    when (currentState) {
+                        ConversationState.ASKING_NAME -> robot.askQuestion("I'm still listening. What is your name?")
+                        ConversationState.ASKING_DRINK -> robot.askQuestion("I missed that. What is your favourite drink?")
+                        ConversationState.PLACING_BAG -> robot.askQuestion("Please let me know when you have finished placing your bag.")
+                        else -> {}
+                    }
+                }, 2000)
+            }
         }
     }
 
     // --- Vision Logic ---
-
     private fun extractGuestAttribute(cameraFrame: Bitmap, onResult: (String) -> Unit) {
         val image = InputImage.fromBitmap(cameraFrame, 0)
 
@@ -180,7 +241,6 @@ class MainActivity : AppCompatActivity(),
                 if (detectedObjects.isNotEmpty()) {
                     val boundingBox = detectedObjects[0].boundingBox
 
-                    // Ensure bounds are within the image dimensions to prevent a crash
                     val left = boundingBox.left.coerceAtLeast(0)
                     val top = (boundingBox.top + (boundingBox.height() / 4)).coerceAtLeast(0)
                     val width = boundingBox.width().coerceAtMost(cameraFrame.width - left)
@@ -241,15 +301,12 @@ class MainActivity : AppCompatActivity(),
     }
 
     private fun getCurrentCameraFrame(): Bitmap {
-        // TODO: Replace this placeholder with your actual CameraX or Temi camera feed Bitmap.
-        // Returning a 1x1 black bitmap so the code compiles and runs without crashing.
         val fallbackBitmap = Bitmap.createBitmap(100, 100, Bitmap.Config.ARGB_8888)
-        fallbackBitmap.eraseColor(Color.RED) // Mocking a red shirt for testing
+        fallbackBitmap.eraseColor(Color.RED)
         return fallbackBitmap
     }
 
     // --- YAMNet Doorbell Logic ---
-
     private fun startAudioClassification() {
         if (classifier != null) return
         try {
@@ -270,10 +327,23 @@ class MainActivity : AppCompatActivity(),
                     val currentTime = System.currentTimeMillis()
                     if (currentTime - lastDoorbellTime > DOORBELL_COOLDOWN_MS) {
                         lastDoorbellTime = currentTime
+
                         runOnUiThread {
+                            // Removed the cancellation of bagTimerRunnable here as the timer no longer exists
+
                             robot.finishConversation()
                             currentState = ConversationState.IDLE
-                            robot.speak(TtsRequest.create("Excuse me, someone is at the door", true))
+
+                            robot.speak(TtsRequest.create("Excuse me, someone is at the door.", false))
+
+                            val doorLocation = "door"
+                            if (robot.locations.any { it.equals(doorLocation, ignoreCase = true) }) {
+                                Log.d("DoorbellEvent", "Navigating to $doorLocation")
+                                robot.goTo(doorLocation)
+                            } else {
+                                Log.e("Navigation", "Location '$doorLocation' not found.")
+                                robot.speak(TtsRequest.create("I heard the doorbell, but I don't know where the door is.", false))
+                            }
                         }
                     }
                 }
