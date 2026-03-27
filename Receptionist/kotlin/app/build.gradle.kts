@@ -48,6 +48,7 @@ dependencies {
     implementation(libs.temi.sdk)
     implementation(libs.tensorflow.lite.task.audio)
     implementation("com.google.mlkit:object-detection:17.0.2")
+    implementation("androidx.camera:camera-video:1.3.0")
     implementation(libs.androidx.palette.ktx)
 
     implementation(libs.androidx.camera.core)
