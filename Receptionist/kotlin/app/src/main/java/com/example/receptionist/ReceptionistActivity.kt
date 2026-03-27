@@ -68,12 +68,14 @@ open class ReceptionistActivity : AppCompatActivity(),
         ASKING_DRINK,
         WAITING_FOR_BAG,
         PLACING_BAG,
-        ASKING_HOST,
-        FOLLOWING_HOST,
-        IDLE
+        IDLE,
+        FINISHED
     }
 
     private var guest1 = Guest()
+    private var guest2 = Guest()
+    private var currentGuestNumber = 1
+
     private var userName: String = ""
     private var userDrink: String = ""
     private var currentState = ConversationState.IDLE
@@ -115,17 +117,12 @@ open class ReceptionistActivity : AppCompatActivity(),
     override fun onRobotReady(isReady: Boolean) {
         if (isReady) {
             robot.hideTopBar()
-            Log.d("RobotLocations", "Available: ${robot.locations}")
-
-            val doorLocation = "door"
-            if (robot.locations.any { it.equals(doorLocation, ignoreCase = true) }) {
-                Log.d("Navigation", "Going to door immediately on ready")
-                robot.goTo(doorLocation)
-            } else {
-                Log.e("Navigation", "Location 'door' not found. Starting conversation as fallback.")
-                currentState = ConversationState.ASKING_NAME
-                robot.askQuestion("Hi there, what is your name?")
+            val homeLocation = "home base"
+            if (robot.locations.any { it.equals(homeLocation, ignoreCase = true) }) {
+                robot.goTo(homeLocation)
             }
+            currentState = ConversationState.IDLE
+            currentGuestNumber = 1
         }
     }
 
@@ -135,34 +132,43 @@ open class ReceptionistActivity : AppCompatActivity(),
         descriptionId: Int,
         description: String
     ) {
-        Log.d("GoToStatus", "Location: $location, Status: $status")
-
         if (status == OnGoToLocationStatusChangedListener.COMPLETE) {
             when {
+                location.equals("home base", ignoreCase = true) -> {
+                    if (currentState != ConversationState.FINISHED) {
+                        currentState = ConversationState.IDLE
+                    }
+                }
                 location.equals("door", ignoreCase = true) -> {
                     currentState = ConversationState.ASKING_NAME
                     robot.askQuestion("Hi there, what is your name?")
                 }
                 location.equals("living room 2", ignoreCase = true) -> {
-                    robot.speak(TtsRequest.create("We are at the living room. I will take you to an available seat.", false))
-                    val seatLocation = "seat 1"
+                    robot.speak(TtsRequest.create("We are at the living room. I will take you to your seat.", false))
+                    val seatLocation = if (currentGuestNumber == 1) "seat 1" else "seat 2"
                     if (robot.locations.any { it.equals(seatLocation, ignoreCase = true) }) {
                         robot.goTo(seatLocation)
-                    } else {
-                        Log.e("Navigation", "Location '$seatLocation' not found.")
                     }
                 }
-                location.equals("seat 1", ignoreCase = true) -> {
-                    Log.d("Navigation", "Successfully arrived at seat 1")
-                    robot.speak(TtsRequest.create("Please take a seat.", true))
+                location.equals("seat 1", ignoreCase = true) || location.equals("seat 2", ignoreCase = true) -> {
+                    robot.speak(TtsRequest.create("Please take a seat.", false))
+
+                    if (currentGuestNumber == 1) {
+                        // Prepare for Guest 2
+                        currentGuestNumber = 2
+                        robot.goTo("home base")
+                    } else {
+                        // Sequence complete
+                        currentState = ConversationState.FINISHED
+                        robot.speak(TtsRequest.create("All guests are seated. Returning to base.", false))
+                        robot.goTo("home base")
+                    }
                 }
             }
         }
     }
 
     override fun onAsrResult(asrResult: String, sttLanguage: SttLanguage) {
-        Log.d("ASR_Result", "Heard: $asrResult")
-
         when (currentState) {
             ConversationState.ASKING_NAME -> {
                 var spokenText = asrResult.lowercase()
@@ -174,32 +180,31 @@ open class ReceptionistActivity : AppCompatActivity(),
                     }
                 }
                 userName = spokenText.replaceFirstChar { it.uppercase() }
-                guest1.name = userName
+
+                if (currentGuestNumber == 1) guest1.name = userName else guest2.name = userName
+
                 currentState = ConversationState.ASKING_DRINK
                 robot.askQuestion("Nice to meet you, $userName. What is your favourite drink?")
             }
             ConversationState.ASKING_DRINK -> {
                 userDrink = asrResult
-                guest1.drink = userDrink
                 robot.finishConversation()
-                currentState = ConversationState.WAITING_FOR_BAG
-                val request = TtsRequest.create("Got it! Your name is $userName, and your favourite drink is $userDrink.", true)
-                robot.speak(request)
+
+                if (currentGuestNumber == 1) {
+                    guest1.drink = userDrink
+                    robot.speak(TtsRequest.create("Got it! Your favourite drink is $userDrink. I will take you to the living room now.", true))
+                    startNavigationToLivingRoom(guest1)
+                } else {
+                    guest2.drink = userDrink
+                    currentState = ConversationState.WAITING_FOR_BAG
+                    val request = TtsRequest.create("Got it! Your name is $userName, and your favourite drink is $userDrink.", true)
+                    robot.speak(request)
+                }
             }
             ConversationState.PLACING_BAG -> {
                 robot.finishConversation()
-                currentState = ConversationState.IDLE
                 robot.speak(TtsRequest.create("Thank you. I will take you to the living room now.", true))
-                val currentFrame = getCurrentCameraFrame()
-                extractGuestAttribute(currentFrame) { colorString ->
-                    guest1.visualAttribute = colorString
-                    val destination = "living room 2"
-                    if (robot.locations.any { it.equals(destination, ignoreCase = true) }) {
-                        robot.goTo(destination)
-                    } else {
-                        Log.e("Navigation", "Location 'Living Room 2' not found.")
-                    }
-                }
+                startNavigationToLivingRoom(guest2)
             }
             else -> {}
         }
@@ -252,16 +257,13 @@ open class ReceptionistActivity : AppCompatActivity(),
                         lastDoorbellTime = currentTime
 
                         runOnUiThread {
-                            robot.finishConversation()
-                            currentState = ConversationState.IDLE
-                            robot.speak(TtsRequest.create("Excuse me, someone is at the door.", false))
-                            val doorLocation = "door"
-                            if (robot.locations.any { it.equals(doorLocation, ignoreCase = true) }) {
-                                Log.d("DoorbellEvent", "Navigating to $doorLocation")
-                                robot.goTo(doorLocation)
-                            } else {
-                                Log.e("Navigation", "Location '$doorLocation' not found.")
-                                robot.speak(TtsRequest.create("I heard the doorbell, but I don't know where the door is.", false))
+                            if (currentState == ConversationState.IDLE) {
+                                robot.finishConversation()
+                                robot.speak(TtsRequest.create("Excuse me, I hear the doorbell.", false))
+                                val doorLocation = "door"
+                                if (robot.locations.any { it.equals(doorLocation, ignoreCase = true) }) {
+                                    robot.goTo(doorLocation)
+                                }
                             }
                         }
                     }
@@ -283,6 +285,17 @@ open class ReceptionistActivity : AppCompatActivity(),
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQUEST_RECORD_AUDIO && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             startAudioClassification()
+        }
+    }
+
+    private fun startNavigationToLivingRoom(guest: Guest) {
+        val currentFrame = getCurrentCameraFrame()
+        extractGuestAttribute(currentFrame) { colorString ->
+            guest.visualAttribute = colorString
+            val destination = "living room 2"
+            if (robot.locations.any { it.equals(destination, ignoreCase = true) }) {
+                robot.goTo(destination)
+            }
         }
     }
 
@@ -312,7 +325,6 @@ open class ReceptionistActivity : AppCompatActivity(),
                 }
             }
             .addOnFailureListener {
-                Log.e("Vision", "Object detection failed", it)
                 onResult("unknown colour")
             }
     }
